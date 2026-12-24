@@ -40,6 +40,9 @@ static void mqtt_sock_recv(void *arg, nni_aio *aio);
 static void mqtt_send_cb(void *arg);
 static void mqtt_recv_cb(void *arg);
 static void mqtt_timer_cb(void *arg);
+#ifdef NNG_SUPP_SQLITE
+static void mqtt_replay_free_prefetched(mqtt_sock_t *s);
+#endif
 
 static int  mqtt_pipe_init(void *arg, nni_pipe *pipe, void *s);
 static void mqtt_pipe_fini(void *arg);
@@ -109,6 +112,20 @@ struct mqtt_sock_s {
 	nni_id_map      sent_unack;      // send messages unacknowledged
 #ifdef NNG_SUPP_SQLITE
 	nni_mqtt_sqlite_option *sqlite_opt;
+	// streaming replay of the offline cache
+	int64_t   rp_cursor;       // id of the last row handed out
+	nni_msg  *rp_msgs[256];    // prefetched rows, not yet sent
+	int64_t   rp_ids[256];
+	int       rp_head;
+	int       rp_count;
+	int64_t  *rp_pid_row;      // [65536] packet id -> row id of an unacked replayed msg
+	int       rp_inflight;
+	int64_t   rp_del[256];     // acked rows waiting to be deleted
+	int       rp_ndel;
+	int       rp_live_run;     // live sends since the last replay send (fair scheduling)
+	int64_t   rp_sending_row;  // QoS 0 row being written right now, deleted when the write completes
+	nni_time  rp_progress;     // last time a replayed msg was sent or acked (stall detection)
+	nni_time  rp_warn;         // rate limit for storage warnings
 #endif
 	// user defined option
 	nni_time retry_wait;
@@ -208,6 +225,20 @@ mqtt_sock_fini(void *arg)
 	mqtt_sock_t *s = arg;
 	nni_id_map_fini(&s->sent_unack);
 #ifdef NNG_SUPP_SQLITE
+	mqtt_replay_free_prefetched(s);
+	if (s->rp_pid_row != NULL) {
+		nni_free(s->rp_pid_row, 65536 * sizeof(int64_t));
+		s->rp_pid_row = NULL;
+	}
+	// graceful stop: persist what is still staged in RAM
+	if (sqlite_is_enabled(s->sqlite_opt) &&
+	    !nni_lmq_empty(&s->sqlite_opt->offline_cache)) {
+		sqlite_flush_offline_cache(s->sqlite_opt);
+		if (!nni_lmq_empty(&s->sqlite_opt->offline_cache)) {
+			log_error("offline cache: %zu staged messages could not be persisted at shutdown and are lost",
+			    nni_lmq_len(&s->sqlite_opt->offline_cache));
+		}
+	}
 	nni_mqtt_sqlite_db_fini(s->sqlite_opt);
 	nng_mqtt_free_sqlite_opt(s->sqlite_opt);
 #endif
@@ -479,6 +510,255 @@ mqtt_pipe_recv_msgq_putq(mqtt_pipe_t *p, nni_msg *msg)
 	return rv;
 }
 
+
+#if defined(NNG_SUPP_SQLITE)
+/* Stage a message in the RAM part of the offline cache (flushed to SQLite in batches). A full
+ * queue is flushed first; the message is only dropped if it still cannot be queued, which
+ * means SQLite keeps failing and the RAM queue is full. */
+static void
+mqtt_offline_stage(nni_mqtt_sqlite_option *sq, nni_msg *msg)
+{
+	if (nni_lmq_put(&sq->offline_cache, msg) != 0) {
+		sqlite_flush_offline_cache(sq);
+		if (nni_lmq_put(&sq->offline_cache, msg) != 0) {
+			log_error("offline cache: RAM queue full and SQLite not writable, message dropped");
+			nni_msg_free(msg);
+			return;
+		}
+	}
+	if (nni_lmq_full(&sq->offline_cache)) {
+		sqlite_flush_offline_cache(sq);
+	}
+}
+
+/* ---- streaming replay of the SQLite offline cache (see patches/apply_replay_patch.py) ---- */
+#define MQTT_REPLAY_BATCH    256 /* rows prefetched per SELECT */
+#define MQTT_REPLAY_WINDOW   256 /* replayed QoS1 msgs in flight */
+#define MQTT_REPLAY_DELBATCH 128 /* acked rows deleted per transaction */
+#define MQTT_REPLAY_FAIR     16  /* live sends in a row before one replay send is tried */
+#define MQTT_REPLAY_ACK_TIMEOUT (60 * NNI_SECOND) /* no PUBACK for this long: reconnect */
+
+/* Delete the acked rows. All or nothing: on failure the ids stay pending and are tried again
+ * with the next batch, so an acked message is never forgotten (at worst it is sent twice). */
+static int
+mqtt_replay_flush_del(mqtt_sock_t *s)
+{
+	nni_mqtt_sqlite_option *sqlite = mqtt_sock_get_sqlite_option(s);
+	if (s->rp_ndel == 0) {
+		return 0;
+	}
+	if (sqlite == NULL || sqlite->db == NULL) {
+		return -1;
+	}
+	int rc = nni_mqtt_qos_db_remove_client_offline_msg_batch(
+	    sqlite->db, s->rp_del, s->rp_ndel);
+	if (rc != 0) {
+		nni_time now = nni_clock();
+		if (now - s->rp_warn > 10 * NNI_SECOND) {
+			s->rp_warn = now;
+			log_warn("offline cache: deleting %d acked rows failed (sqlite rc %d), will retry", s->rp_ndel, rc);
+		}
+		return rc;
+	}
+	s->rp_ndel = 0;
+	return 0;
+}
+
+/* Remember an acked row for deletion. If the list is full and cannot be flushed the row is
+ * simply left in the table: it will be sent again after the next reconnect (duplicate, no loss). */
+static void
+mqtt_replay_del_add(mqtt_sock_t *s, int64_t row)
+{
+	if (s->rp_ndel >= (int) (sizeof(s->rp_del) / sizeof(s->rp_del[0]))) {
+		if (mqtt_replay_flush_del(s) != 0) {
+			return;
+		}
+	}
+	s->rp_del[s->rp_ndel++] = row;
+	if (s->rp_ndel >= MQTT_REPLAY_DELBATCH) {
+		(void) mqtt_replay_flush_del(s);
+	}
+}
+
+/* Free the prefetched rows; they are still in the table. Also used by mqtt_sock_fini. */
+static void
+mqtt_replay_free_prefetched(mqtt_sock_t *s)
+{
+	while (s->rp_count > 0) {
+		nni_msg_free(s->rp_msgs[s->rp_head]);
+		s->rp_head++;
+		s->rp_count--;
+	}
+	s->rp_head = 0;
+}
+
+/* Called with s->mtx held, when a pipe goes up or down. Rows that were sent but not
+ * acknowledged are still in the DB, so they are sent again later (at-least-once). */
+static void
+mqtt_replay_reset(mqtt_sock_t *s)
+{
+	(void) mqtt_replay_flush_del(s);
+	mqtt_replay_free_prefetched(s);
+	s->rp_cursor      = 0;
+	s->rp_inflight    = 0;
+	s->rp_sending_row = 0;
+	if (s->rp_pid_row != NULL) {
+		memset(s->rp_pid_row, 0, 65536 * sizeof(int64_t));
+	}
+}
+
+/* Hand the next cached message to the pipe. s->mtx held. Returns true if one was sent. */
+static bool
+mqtt_replay_send_next(mqtt_sock_t *s, mqtt_pipe_t *p)
+{
+	nni_mqtt_sqlite_option *sqlite = mqtt_sock_get_sqlite_option(s);
+	nni_msg                *msg;
+	int64_t                 row;
+	uint16_t                pid = 0;
+	uint8_t                 qos;
+
+	if (p == NULL || p->busy || nni_atomic_get_bool(&p->closed) ||
+	    !sqlite_is_enabled(sqlite) || sqlite->db == NULL) {
+		return false;
+	}
+	if (s->rp_inflight >= MQTT_REPLAY_WINDOW) {
+		return false;
+	}
+	if (s->rp_pid_row == NULL) {
+		s->rp_pid_row = nni_zalloc(65536 * sizeof(int64_t));
+		if (s->rp_pid_row == NULL) {
+			return false;
+		}
+	}
+again:
+	if (s->rp_count == 0) {
+		if (!nni_lmq_empty(&sqlite->offline_cache)) {
+			sqlite_flush_offline_cache(sqlite);
+		}
+		s->rp_head = 0;
+		for (int tries = 0; tries < 8 && s->rp_count == 0; tries++) {
+			int64_t last = s->rp_cursor;
+			int     cnt  = nni_mqtt_qos_db_get_client_offline_msg_batch(
+                            sqlite->db, s->rp_cursor, sqlite->bridge_name,
+                            MQTT_REPLAY_BATCH, s->rp_msgs, s->rp_ids, &last);
+			if (cnt < 0) {
+				// storage error: not the same as "cache empty", try again on the next event
+				nni_time now = nni_clock();
+				if (now - s->rp_warn > 10 * NNI_SECOND) {
+					s->rp_warn = now;
+					log_warn("offline cache: reading the next batch failed, will retry");
+				}
+				return false;
+			}
+			if (cnt > 0) {
+				s->rp_count = cnt;
+			} else if (last > s->rp_cursor) {
+				s->rp_cursor = last; // only undecodable rows: skip past them (they stay in the table)
+			} else {
+				return false; // empty
+			}
+		}
+		if (s->rp_count == 0) {
+			return false;
+		}
+	}
+	msg = s->rp_msgs[s->rp_head];
+	row = s->rp_ids[s->rp_head];
+
+	qos = nni_mqtt_msg_get_publish_qos(msg);
+	if (qos == 2) {
+		/* This client has no outbound QoS 2 state machine (PUBREC is dropped, no PUBREL is
+		 * sent), so a replayed QoS 2 message could never complete: it would hold a window slot
+		 * and force a reconnect every MQTT_REPLAY_ACK_TIMEOUT. Leave the row, say so, go on. */
+		nni_time now = nni_clock();
+		if (now - s->rp_warn > 10 * NNI_SECOND) {
+			s->rp_warn = now;
+			log_warn("offline cache: QoS 2 rows are not replayed by this client, skipped (left in the table)");
+		}
+		s->rp_head++;
+		s->rp_count--;
+		s->rp_cursor = row;
+		nni_msg_free(msg);
+		goto again;
+	}
+	if (qos > 0) {
+		/* fresh packet id: not used by live traffic nor by another replayed msg */
+		for (int tries = 0; tries < 65535; tries++) {
+			uint16_t cand = mqtt_get_next_packet_id(&s->next_packet_id);
+			if (cand != 0 && s->rp_pid_row[cand] == 0 &&
+			    nni_id_get(&s->sent_unack, cand) == NULL) {
+				pid = cand;
+				break;
+			}
+		}
+		if (pid == 0) {
+			return false; /* try again later; msg stays prefetched */
+		}
+		/* patch the id inside the already-encoded body: topic len(2) topic id(2) ... */
+		uint8_t *b = nni_msg_body(msg);
+		size_t   l = nni_msg_len(msg);
+		if (l < 2) {
+			goto bad;
+		}
+		size_t tlen = ((size_t) b[0] << 8) | b[1];
+		if (l < 2 + tlen + 2) {
+			goto bad;
+		}
+		b[2 + tlen]     = (uint8_t) (pid >> 8);
+		b[2 + tlen + 1] = (uint8_t) (pid & 0xff);
+		nni_mqtt_msg_set_packet_id(msg, pid);
+	}
+	s->rp_head++;
+	s->rp_count--;
+	s->rp_cursor = row;
+	if (qos > 0) {
+		if (s->rp_inflight == 0) {
+			s->rp_progress = nni_clock(); // the ack clock starts when the window was empty
+		}
+		s->rp_pid_row[pid] = row;
+		s->rp_inflight++;
+	} else {
+		/* QoS 0 has no ack: the row may go only when the write has completed
+		 * (mqtt_send_cb); a failed write leaves it in the table. */
+		s->rp_sending_row = row;
+	}
+	nni_msg_set_timestamp(msg, nni_clock());
+	p->busy = true;
+	nni_aio_set_msg(&p->send_aio, msg);
+	nni_pipe_send(p->pipe, &p->send_aio);
+#ifdef NNG_ENABLE_STATS
+	nni_stat_inc(&s->msg_resend, 1);
+#endif
+	return true;
+
+bad:
+	/* malformed body: skip it for this connection, leave the row and say so */
+	log_warn("offline cache: row %lld has a malformed body, skipped (left in the table)", (long long) row);
+	s->rp_head++;
+	s->rp_count--;
+	s->rp_cursor = row;
+	nni_msg_free(msg);
+	return false;
+}
+
+/* PUBACK (QoS 1) or PUBCOMP received. s->mtx held. Returns true if the id belonged to a
+ * replayed message. The client does not implement the outbound QoS 2 exchange (PUBREC is
+ * dropped, PUBCOMP is treated like PUBACK everywhere), replay follows the same convention. */
+static bool
+mqtt_replay_on_ack(mqtt_sock_t *s, uint16_t pid)
+{
+	int64_t row;
+	if (s->rp_pid_row == NULL || (row = s->rp_pid_row[pid]) == 0) {
+		return false;
+	}
+	s->rp_pid_row[pid] = 0;
+	s->rp_inflight--;
+	s->rp_progress = nni_clock();
+	mqtt_replay_del_add(s, row);
+	return true;
+}
+#endif
+
 // Should be called with mutex lock hold. and it will unlock mtx.
 // flag indicates if need to skip msg in sqlite 1: check sqlite 0: only aio
 static inline void
@@ -502,20 +782,8 @@ mqtt_send_msg(nni_aio *aio, mqtt_ctx_t *arg)
 	}
 	msg = nni_aio_get_msg(aio);
 	if (msg == NULL) {
-		// start sending cached msg
-#if defined(NNG_SUPP_SQLITE)
-		nni_mqtt_sqlite_option *sqlite =
-		    mqtt_sock_get_sqlite_option(s);
-		if (sqlite_is_enabled(sqlite)) {
-			if (!nni_lmq_empty(&sqlite->offline_cache)) {
-				sqlite_flush_offline_cache(sqlite);
-			}
-			msg = sqlite_get_cache_msg(sqlite);
-		}
-#endif
-		if (msg == NULL) {
-			goto out;
-		}
+		// cached msgs are replayed by mqtt_replay_send_next() (acked before deleted)
+		goto out;
 	}
 
 	nni_msg_set_timestamp(msg, nni_clock());
@@ -605,9 +873,23 @@ mqtt_send_msg(nni_aio *aio, mqtt_ctx_t *arg)
 		if (nni_lmq_full(&p->send_messages)) {
 			if (qos > 0 || ptype == NNG_MQTT_SUBSCRIBE ||
 			    ptype == NNG_MQTT_UNSUBSCRIBE) {
-				log_warn("Cached Message lost! pipe is busy and lmq is full\n");
 				(void) nni_lmq_get(&p->send_messages, &tmsg);
-				nni_msg_free(tmsg);
+#if defined(NNG_SUPP_SQLITE)
+				{
+					nni_mqtt_sqlite_option *sq = mqtt_sock_get_sqlite_option(s);
+					if (sqlite_is_enabled(sq) &&
+					    nni_mqtt_msg_get_packet_type(tmsg) == NNG_MQTT_PUBLISH &&
+					    nni_mqtt_msg_get_publish_qos(tmsg) > 0) {
+						// spill to disk, replayed later
+						mqtt_offline_stage(sq, tmsg);
+						tmsg = NULL;
+					}
+				}
+#endif
+				if (tmsg != NULL) {
+					log_warn("Cached Message lost! pipe is busy and lmq is full\n");
+					nni_msg_free(tmsg);
+				}
 #ifdef NNG_ENABLE_STATS
 				nni_stat_inc(&s->msg_send_drop, 1);
 				log_info("inflight window size %d",
@@ -656,6 +938,9 @@ mqtt_pipe_start(void *arg)
 	s->disconnect_code = NNG_MQTT_SUCCESS;
 	s->dis_prop        = NULL;
 	p->busy			   = false;
+#if defined(NNG_SUPP_SQLITE)
+	mqtt_replay_reset(s);
+#endif
 
 	if ((c = nni_list_first(&s->send_queue)) != NULL) {
 		nni_aio *aio = c->saio;
@@ -699,6 +984,7 @@ mqtt_pipe_close(void *arg)
 	nni_aio_close(&p->time_aio);
 
 #if defined(NNG_SUPP_SQLITE)
+	mqtt_replay_reset(s);
 	// flush to disk
 	if (!nni_lmq_empty(&p->send_messages)) {
 		log_info("cached msg into sqlite");
@@ -784,6 +1070,17 @@ mqtt_timer_cb(void *arg)
 		return;
 	}
 
+#if defined(NNG_SUPP_SQLITE)
+	// A replayed message whose PUBACK never comes occupies a window slot for good. MQTT does not
+	// retransmit on a live connection, so reconnect: the rows are still in the table.
+	if (s->rp_inflight > 0 && nni_clock() - s->rp_progress > MQTT_REPLAY_ACK_TIMEOUT) {
+		log_warn("offline cache: no PUBACK for replayed messages for %d s, reconnecting",
+		    (int) (MQTT_REPLAY_ACK_TIMEOUT / NNI_SECOND));
+		nni_mtx_unlock(&s->mtx);
+		nni_pipe_close(p->pipe);
+		return;
+	}
+#endif
 	// Update left time to send pingreq
 	s->timeleft -= s->retry;
 
@@ -846,27 +1143,8 @@ mqtt_timer_cb(void *arg)
 		}
 	}
 #if defined(NNG_SUPP_SQLITE)
-	if (!p->busy) {
-		nni_msg     *msg = NULL;
-		nni_mqtt_sqlite_option *sqlite =
-		    mqtt_sock_get_sqlite_option(s);
-		if (sqlite_is_enabled(sqlite)) {
-			if (!nni_lmq_empty(&sqlite->offline_cache)) {
-				sqlite_flush_offline_cache(sqlite);
-			}
-			if (NULL != (msg = sqlite_get_cache_msg(sqlite))) {
-				p->busy = true;
-				nni_aio_set_msg(&p->send_aio, msg);
-				nni_pipe_send(p->pipe, &p->send_aio);
-				nni_mtx_unlock(&s->mtx);
-#ifdef NNG_ENABLE_STATS
-				nni_stat_inc(&s->msg_resend, 1);
-#endif
-				nni_sleep_aio(s->retry, &p->time_aio);
-				return;
-			}
-		}
-	}
+	mqtt_replay_flush_del(s);
+	(void) mqtt_replay_send_next(s, p);
 #endif
 	nni_mtx_unlock(&s->mtx);
 	nni_sleep_aio(s->retry, &p->time_aio);
@@ -889,6 +1167,15 @@ mqtt_send_cb(void *arg)
 		nni_stat_inc(&s->msg_send_drop, 1);
 #endif
 		nni_aio_set_msg(&p->send_aio, NULL);
+#if defined(NNG_SUPP_SQLITE)
+		// a replayed QoS 0 row whose write failed stays in the table. Only the current pipe
+		// owns rp_sending_row: a completion of an older pipe must not touch the new one's.
+		nni_mtx_lock(&s->mtx);
+		if (s->mqtt_pipe == p) {
+			s->rp_sending_row = 0;
+		}
+		nni_mtx_unlock(&s->mtx);
+#endif
 		log_warn("MQTT client send error %d!", rv);
 		if (s->disconnect_code == 0)
 			s->disconnect_code = 0x8B;
@@ -904,10 +1191,34 @@ mqtt_send_cb(void *arg)
 		return;
 	}
 	p->busy     = false;
+#if defined(NNG_SUPP_SQLITE)
+	// Here p is the current, open pipe (the stale-pipe return is above), so rp_sending_row was
+	// set by a send on this pipe: a write completing after a close never reaches this point.
+	if (s->rp_sending_row != 0) {
+		// the QoS 0 write completed: the replayed row can go
+		mqtt_replay_del_add(s, s->rp_sending_row);
+		s->rp_sending_row = 0;
+	}
+#endif
 
+#if defined(NNG_SUPP_SQLITE)
+	// Fair scheduling: after MQTT_REPLAY_FAIR live sends in a row, one replay send goes first,
+	// so continuous live traffic cannot starve the replay.
+	if (s->rp_live_run >= MQTT_REPLAY_FAIR) {
+		s->rp_live_run = 0;
+		(void) mqtt_replay_send_next(s, p);
+		if (p->busy) {
+			nni_mtx_unlock(&s->mtx);
+			return;
+		}
+	}
+#endif
 	// Check cached ctx in nni_list first
 	// these ctxs are triggered before the pipe is established
 	if ((c = nni_list_first(&s->send_queue)) != NULL) {
+#if defined(NNG_SUPP_SQLITE)
+		s->rp_live_run++;
+#endif
 		nni_aio *aio = c->saio;
 		nni_list_remove(&s->send_queue, c);
 		c->saio = NULL;
@@ -915,12 +1226,23 @@ mqtt_send_cb(void *arg)
 		return;
 	}
 	if (nni_lmq_get(&p->send_messages, &msg) == 0) {
+#if defined(NNG_SUPP_SQLITE)
+		s->rp_live_run++;
+#endif
 		p->busy = true;
 		nni_aio_set_msg(&p->send_aio, msg);
 		nni_pipe_send(p->pipe, &p->send_aio);
 		nni_mtx_unlock(&s->mtx);
 		return;
 	}
+#if defined(NNG_SUPP_SQLITE)
+	s->rp_live_run = 0;
+	(void) mqtt_replay_send_next(s, p);
+	if (p->busy) {
+		nni_mtx_unlock(&s->mtx);
+		return;
+	}
+#endif
 
 	p->busy = false;
 	nni_mtx_unlock(&s->mtx);
@@ -1195,6 +1517,14 @@ mqtt_recv_cb(void *arg)
 		// we have received a UNSUBACK, successful unsubscription
 		packet_id  = nni_mqtt_msg_get_packet_id(msg);
 		p->rid ++;
+#if defined(NNG_SUPP_SQLITE)
+		if ((packet_type == NNG_MQTT_PUBACK || packet_type == NNG_MQTT_PUBCOMP) &&
+		    mqtt_replay_on_ack(s, (uint16_t) packet_id)) {
+			nni_msg_free(msg);
+			(void) mqtt_replay_send_next(s, p); // keep the replay going
+			break;
+		}
+#endif
 		user_aio = nni_id_get(&s->sent_unack, packet_id);
 		if (user_aio != NULL) {
 			nni_msg *reply = NULL;
@@ -1419,11 +1749,7 @@ mqtt_cancel_send(nni_aio *aio, void *arg, int rv)
 				mqtt_sock_get_sqlite_option(s);
 			if (sqlite_is_enabled(sqlite)) {
 				nni_msg_clone(tmsg);
-				nni_lmq_put(&sqlite->offline_cache, tmsg);
-				if (nni_lmq_full(&sqlite->offline_cache)) {
-					log_info("flushed offline cache msg");
-					sqlite_flush_offline_cache(sqlite);
-				}
+				mqtt_offline_stage(sqlite, tmsg);
 				// assuming no one use SQLite built-in but disable it?
 			} else {
 #ifdef NNG_ENABLE_STATS
@@ -1489,6 +1815,13 @@ mqtt_ctx_send(void *arg, nni_aio *aio)
 	case NNG_MQTT_SUBSCRIBE:
 	case NNG_MQTT_UNSUBSCRIBE:
 		packet_id = mqtt_get_next_packet_id(&s->next_packet_id);
+#if defined(NNG_SUPP_SQLITE)
+		// ids held by an unacked replayed message are not free. At most MQTT_REPLAY_WINDOW ids
+		// are reserved, so a free one is always found well within the 65535 tries.
+		for (int t = 0; t < 65535 && s->rp_pid_row != NULL && s->rp_pid_row[packet_id] != 0; t++) {
+			packet_id = mqtt_get_next_packet_id(&s->next_packet_id);
+		}
+#endif
 		nni_mqtt_msg_set_packet_id(msg, packet_id);
 		break;
 	default:
@@ -1524,11 +1857,7 @@ mqtt_ctx_send(void *arg, nni_aio *aio)
 				&& (qos > 0 || s->retry_qos_0)) {
 			// the msg order is exactly as same as the ctx
 			// in send_queue
-			nni_lmq_put(&sqlite->offline_cache, msg);
-			if (nni_lmq_full(&sqlite->offline_cache)) {
-				log_info("flushed offline cache msg");
-				sqlite_flush_offline_cache(sqlite);
-			}
+			mqtt_offline_stage(sqlite, msg);
 			nni_mtx_unlock(&s->mtx);
 			nni_aio_set_msg(aio, NULL);
 			nni_aio_finish_error(aio, NNG_ECLOSED);
