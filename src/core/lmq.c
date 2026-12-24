@@ -102,6 +102,15 @@ nni_lmq_put(nni_lmq *lmq, nng_msg *msg)
 	return (0);
 }
 
+nng_msg *
+nni_lmq_peek(nni_lmq *lmq, size_t idx)
+{
+	if (idx >= lmq->lmq_len) {
+		return NULL;
+	}
+	return lmq->lmq_msgs[(lmq->lmq_get + idx) & lmq->lmq_mask];
+}
+
 int
 nni_lmq_get(nni_lmq *lmq, nng_msg **mp)
 {

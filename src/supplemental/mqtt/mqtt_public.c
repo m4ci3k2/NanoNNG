@@ -1155,6 +1155,73 @@ nng_mqtt_alloc_sqlite_opt(nng_mqtt_sqlite_option **opt)
 	return (rv);
 }
 
+/* Move up to n of the oldest msgs from src into the SQLite cache. Returns how many were stored;
+ * msgs that could not be stored stay in src. */
+/* Move up to n msgs from the head of src into the SQLite cache, in one transaction.
+ * src is not touched until the commit has succeeded: the batch works on a queue of copies of
+ * the pointers. Returns the number of messages stored, or 0 and src exactly as it was (same
+ * messages, same order, nothing freed) if nothing could be stored. */
+int
+nng_mqtt_sqlite_spill_lmq(nng_mqtt_sqlite_option *opt, nng_lmq *src, int n)
+{
+	nni_lmq  tmp;
+	nni_msg *m;
+	size_t   avail;
+
+	if (opt == NULL || opt->db == NULL || opt->sqlite_conf == NULL ||
+	    !opt->sqlite_conf->enable || n <= 0) {
+		return 0;
+	}
+	avail = nni_lmq_len(src);
+	if (avail > (size_t) n) {
+		avail = (size_t) n;
+	}
+	if (avail == 0) {
+		return 0;
+	}
+	nni_lmq_init(&tmp, avail); // a failed allocation leaves a smaller queue: checked here
+	if (nni_lmq_cap(&tmp) < avail) {
+		nni_lmq_fini(&tmp);
+		return 0;
+	}
+	for (size_t i = 0; i < avail; i++) {
+		m = nni_lmq_peek(src, i); // the i-th message of src, not removed
+		(void) nni_lmq_put(&tmp, m); // cannot fail: tmp holds avail
+	}
+	if (nni_mqtt_qos_db_set_client_offline_msg_batch(
+	        opt->db, &tmp, opt->bridge_name, opt->proto_ver) == 0) {
+		// stored (and freed by the batch): only drop the now dangling slots from src
+		for (size_t i = 0; i < avail; i++) {
+			(void) nni_lmq_get(src, &m);
+		}
+		nni_lmq_fini(&tmp);
+		return (int) avail;
+	}
+	// Not stored: tmp holds the same pointers as src. Forget them without freeing.
+	while (nni_lmq_get(&tmp, &m) == 0) {
+	}
+	nni_lmq_fini(&tmp);
+	return 0;
+}
+
+/* Persist the RAM staging cache. Returns 0 if it is empty afterwards, else NNG_EAGAIN (messages remain in RAM):
+ * the caller (shutdown) can then report that messages were not persisted. */
+int
+nng_mqtt_sqlite_flush_cache(nng_mqtt_sqlite_option *opt)
+{
+	if (opt == NULL || opt->db == NULL || opt->sqlite_conf == NULL ||
+	    !opt->sqlite_conf->enable) {
+		return 0; // nothing to persist into, nothing was staged
+	}
+	if (nni_lmq_empty(&opt->offline_cache)) {
+		return 0;
+	}
+	int rv = nni_mqtt_qos_db_set_client_offline_msg_batch(opt->db,
+	    &opt->offline_cache, opt->bridge_name, opt->proto_ver);
+	// one error convention for callers: the SQLite code is logged by the batch, not returned
+	return (rv == 0 && nni_lmq_empty(&opt->offline_cache)) ? 0 : NNG_EAGAIN;
+}
+
 int
 nng_mqtt_free_sqlite_opt(nng_mqtt_sqlite_option *opt)
 {

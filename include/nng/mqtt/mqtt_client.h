@@ -608,6 +608,8 @@ typedef struct nng_mqtt_sqlite_option nng_mqtt_sqlite_option;
 #if defined(NNG_SUPP_SQLITE)
 NNG_DECL int  nng_mqtt_alloc_sqlite_opt(nng_mqtt_sqlite_option **);
 NNG_DECL int  nng_mqtt_free_sqlite_opt(nng_mqtt_sqlite_option *);
+NNG_DECL int  nng_mqtt_sqlite_flush_cache(nng_mqtt_sqlite_option *); // 0 = nothing left in RAM, NNG_EAGAIN = some messages could not be persisted
+NNG_DECL int  nng_mqtt_sqlite_spill_lmq(nng_mqtt_sqlite_option *, nng_lmq *, int);
 NNG_DECL void nng_mqtt_set_sqlite_conf(nng_mqtt_sqlite_option *opt,
     void *config, const char *bridge_name, uint8_t pro_ver, void *conf_sqlite);
 NNG_DECL void nng_mqtt_sqlite_db_init(nng_mqtt_sqlite_option *, const char *);
