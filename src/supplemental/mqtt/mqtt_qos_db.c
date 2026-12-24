@@ -14,6 +14,28 @@
 #define table_pipe_client "t_pipe_client"
 #define table_client_msg "t_client_msg"
 #define table_client_offline_msg "t_client_offline_msg"
+
+/* One sqlite3 handle is shared by the client socket (under its own mutex), the broker's bridge
+ * code (spill) and the replay path. BEGIN/COMMIT from two threads would interleave, so every
+ * writer takes this lock. Lock order: bridge mtx -> socket mtx -> DB lock.
+ *
+ * Scope: the bridge cache entry points (batch insert, batch read, batch delete, eviction) take
+ * it. It is a leaf lock and is not recursive, so the helpers they call (client info lookup)
+ * must not take it. The single-message offline functions and the broker's own tables
+ * (t_msg, t_pipe_client, retain) are used by the broker on its own handle or by tests, never
+ * concurrently with the bridge on the same handle. A lock per handle would be finer; one lock
+ * is enough here because a process has a handful of bridges and the sections are short. */
+#if defined(_WIN32)
+#include <windows.h>
+static SRWLOCK g_db_mtx = SRWLOCK_INIT;
+#define DB_LOCK()   AcquireSRWLockExclusive(&g_db_mtx)
+#define DB_UNLOCK() ReleaseSRWLockExclusive(&g_db_mtx)
+#else
+#include <pthread.h>
+static pthread_mutex_t g_db_mtx = PTHREAD_MUTEX_INITIALIZER;
+#define DB_LOCK()   pthread_mutex_lock(&g_db_mtx)
+#define DB_UNLOCK() pthread_mutex_unlock(&g_db_mtx)
+#endif
 #define table_client_info "t_client_info"
 #define table_retain "t_retain"
 
@@ -1049,36 +1071,71 @@ nni_mqtt_qos_db_reset_client_msg_pipe_id(sqlite3 *db, const char *config_name)
 	sqlite3_exec(db, "COMMIT;", 0, 0, 0);
 }
 
+/* Keep the newest `limit` rows of one client. The cut is the id of the (limit+1)-th newest row,
+ * found through the (info_id, id DESC) index, so it stays correct when ids are sparse (deleted
+ * rows, several clients sharing the table). The walk is O(limit), so a cheap test runs first:
+ * ids only grow, hence MAX(id)-MIN(id) < limit means fewer than limit rows. The cache may exceed
+ * `limit` by 1/16 before it is trimmed back to `limit`, which keeps the walk off the hot path.
+ * Eviction is an explicit loss policy: rows beyond the cap are dropped, replayed or not. */
 static void
-remove_oldest_client_msg(
+remove_oldest_client_msg_nl(
     sqlite3 *db, const char *table_name, uint64_t limit, int info_id)
 {
-	sqlite3_stmt *stmt;
+	sqlite3_stmt *stmt = NULL;
 	char          sql[512] = { 0 };
 
-	// 0 means "no cap": the shipped configs document it as
-	// "( 0 means ineffective )". Without this, LIMIT 0 makes the subquery
-	// empty and NOT IN () deletes the whole table.
+	// 0 means "no cap": the shipped configs document it as "( 0 means ineffective )".
 	if (limit == 0) {
 		return;
 	}
 
 	snprintf(sql, sizeof(sql),
-	    "DELETE FROM %s WHERE info_id = ?1 AND id NOT IN (SELECT id FROM %s"
-	    " WHERE info_id = ?1 ORDER BY id DESC LIMIT ?2)",
+	    "SELECT (SELECT MAX(id) FROM %s WHERE info_id = ?1) - (SELECT MIN(id) FROM %s WHERE info_id = ?1)", table_name, table_name);
+	if (sqlite3_prepare_v2(db, sql, -1, &stmt, 0) != SQLITE_OK) {
+		return;
+	}
+	sqlite3_bind_int(stmt, 1, info_id);
+	int64_t span = -1;
+	if (sqlite3_step(stmt) == SQLITE_ROW &&
+	    sqlite3_column_type(stmt, 0) != SQLITE_NULL) {
+		span = sqlite3_column_int64(stmt, 0);
+	}
+	sqlite3_finalize(stmt);
+	if (span < 0 || (uint64_t) span < limit + limit / 16) {
+		return;
+	}
+
+	snprintf(sql, sizeof(sql),
+	    "DELETE FROM %s WHERE info_id = ?1 AND id <= "
+	    "(SELECT id FROM %s WHERE info_id = ?1 ORDER BY id DESC LIMIT 1 OFFSET ?2)",
 	    table_name, table_name);
 
-	sqlite3_exec(db, "BEGIN;", 0, 0, 0);
-	sqlite3_prepare_v2(db, sql, strlen(sql), &stmt, 0);
-	sqlite3_reset(stmt);
+	if (sqlite3_exec(db, "BEGIN;", 0, 0, 0) != SQLITE_OK) {
+		return;
+	}
+	int ok = 0;
+	if (sqlite3_prepare_v2(db, sql, -1, &stmt, 0) == SQLITE_OK) {
+		sqlite3_bind_int(stmt, 1, info_id);
+		sqlite3_bind_int64(stmt, 2, (sqlite3_int64) limit);
+		ok = (sqlite3_step(stmt) == SQLITE_DONE);
+		sqlite3_finalize(stmt);
+	}
+	int evicted = ok ? sqlite3_changes(db) : 0;
+	if (!ok || sqlite3_exec(db, "COMMIT;", 0, 0, 0) != SQLITE_OK) {
+		sqlite3_exec(db, "ROLLBACK;", 0, 0, 0);
+	} else if (evicted > 0) {
+		// The cap is a deliberate loss policy (oldest first, replayed or not): make it visible.
+		log_warn("offline cache over its limit: %d oldest messages were deleted (data loss)", evicted);
+	}
+}
 
-	sqlite3_bind_int(stmt, 1, info_id);
-	sqlite3_bind_int64(stmt, 2, limit);
-
-	sqlite3_step(stmt);
-	sqlite3_finalize(stmt);
-
-	sqlite3_exec(db, "COMMIT;", 0, 0, 0);
+static void
+remove_oldest_client_msg(
+    sqlite3 *db, const char *table_name, uint64_t limit, int info_id)
+{
+	DB_LOCK();
+	remove_oldest_client_msg_nl(db, table_name, limit, info_id);
+	DB_UNLOCK();
 }
 
 void
@@ -1161,46 +1218,98 @@ nni_mqtt_qos_db_set_client_offline_msg(
 	return rv;
 }
 
+/* Store every message of lmq in one transaction. Ownership rule: a message leaves RAM only
+ * after COMMIT succeeded. On any failure (BEGIN, INSERT, COMMIT) the transaction is rolled
+ * back and ALL messages are put back into lmq in their original order, and an error is
+ * returned. Bounded by the length at entry, so a persistent failure cannot spin.
+ * Returns 0 on success. Called with the DB lock held. */
+static int
+db_set_client_offline_msg_batch_nl(
+    sqlite3 *db, nni_lmq *lmq, const char *config_name, uint8_t proto_ver)
+{
+	int info_id = nni_mqtt_qos_db_get_client_info_id(db, config_name);
+	if (info_id < 0) {
+		return -1;
+	}
+	size_t n = nni_lmq_len(lmq);
+	if (n == 0) {
+		return 0;
+	}
+	nni_msg **staged = nni_zalloc(n * sizeof(*staged));
+	if (staged == NULL) {
+		return NNG_ENOMEM;
+	}
+	size_t taken = 0;
+	while (taken < n && nni_lmq_get(lmq, &staged[taken]) == 0) {
+		taken++;
+	}
+
+	char          sql[] = "INSERT INTO " table_client_offline_msg
+	                      " ( data, proto_ver, info_id ) VALUES ( ? , ? , ?)";
+	sqlite3_stmt *stmt  = NULL;
+	int           rv    = sqlite3_exec(db, "BEGIN;", 0, 0, 0);
+	bool          began = (rv == SQLITE_OK);
+
+	if (rv == SQLITE_OK) {
+		rv = sqlite3_prepare_v2(db, sql, -1, &stmt, 0);
+	}
+	for (size_t i = 0; rv == SQLITE_OK && i < taken; i++) {
+		size_t   len  = 0;
+		uint8_t *blob = nni_mqtt_msg_serialize(staged[i], &len, proto_ver);
+		if (blob == NULL) {
+			// Out of memory (the encoder cannot otherwise fail on a valid message): do not
+			// drop anything, roll the whole batch back and let the caller keep it.
+			log_error("offline cache: message cannot be serialized, batch kept in RAM");
+			rv = SQLITE_NOMEM;
+			break;
+		}
+		sqlite3_reset(stmt);
+		sqlite3_bind_blob64(stmt, 1, blob, len, SQLITE_TRANSIENT);
+		sqlite3_bind_int(stmt, 2, proto_ver);
+		sqlite3_bind_int(stmt, 3, info_id);
+		int step_rc = sqlite3_step(stmt);
+		nng_free(blob, len);
+		if (step_rc != SQLITE_DONE) {
+			rv = step_rc;
+		}
+	}
+	if (stmt != NULL) {
+		sqlite3_finalize(stmt);
+	}
+	if (rv == SQLITE_OK) {
+		rv = sqlite3_exec(db, "COMMIT;", 0, 0, 0);
+	}
+	if (rv != SQLITE_OK) {
+		if (began) {
+			sqlite3_exec(db, "ROLLBACK;", 0, 0, 0);
+		}
+		log_warn("offline cache: batch of %zu msgs not stored (sqlite rc %d), kept in RAM",
+		    taken, rv);
+		// all of them back, same order
+		for (size_t i = 0; i < taken; i++) {
+			if (nni_lmq_put(lmq, staged[i]) != 0) {
+				log_error("offline cache: cannot requeue a message, dropped");
+				nni_msg_free(staged[i]);
+			}
+		}
+		nni_free(staged, n * sizeof(*staged));
+		return rv;
+	}
+	// committed: now the RAM copies can go
+	for (size_t i = 0; i < taken; i++) {
+		nni_msg_free(staged[i]);
+	}
+	nni_free(staged, n * sizeof(*staged));
+	return 0;
+}
+
 int
 nni_mqtt_qos_db_set_client_offline_msg_batch(
     sqlite3 *db, nni_lmq *lmq, const char *config_name, uint8_t proto_ver)
 {
-	int info_id = nni_mqtt_qos_db_get_client_info_id(db, config_name);
-	if(info_id < 0) {
-		return -1;
-	}
-
-	char sql[] =
-	    "INSERT INTO " table_client_offline_msg " ( data, proto_ver, info_id ) "
-	    "VALUES ( ? , ? , ?)";
-
-	sqlite3_stmt *stmt;
-	sqlite3_exec(db, "BEGIN;", 0, 0, 0);
-	sqlite3_prepare_v2(db, sql, strlen(sql), &stmt, 0);
-	size_t lmq_len = nni_lmq_len(lmq);
-	for (size_t i = 0; i < lmq_len; i++) {
-		nni_msg *msg;
-		if (nni_lmq_get(lmq, &msg) == 0) {
-			size_t   len  = 0;
-			uint8_t *blob = nni_mqtt_msg_serialize(msg, &len, proto_ver);
-			if (!blob) {
-				printf("nni_mqtt_msg_serialize failed\n");
-				nni_msg_free(msg);
-				continue;
-			}
-			sqlite3_reset(stmt);
-			sqlite3_bind_blob64(
-			    stmt, 1, blob, len, SQLITE_TRANSIENT);
-			sqlite3_bind_int(stmt, 2, proto_ver);
-			sqlite3_bind_int(stmt, 3, info_id);
-			sqlite3_step(stmt);
-			nng_free(blob, len);
-			nni_msg_free(msg);
-		}
-	}
-	sqlite3_finalize(stmt);
-	int rv = sqlite3_exec(db, "COMMIT;", 0, 0, 0);
-
+	DB_LOCK();
+	int rv = db_set_client_offline_msg_batch_nl(db, lmq, config_name, proto_ver);
+	DB_UNLOCK();
 	return rv;
 }
 
@@ -1236,6 +1345,136 @@ nni_mqtt_qos_db_get_client_offline_msg(
 	sqlite3_exec(db, "COMMIT;", 0, 0, 0);
 
 	return msg;
+}
+
+/* Read up to `limit` rows with id > after_id, oldest first. Rows are NOT deleted.
+ * Returns the number of messages in msgs/ids (>= 0), or -1 if the database could not be read.
+ * *last_scanned is the id of the last row looked at, including rows that failed to decode:
+ * a caller that gets 0 messages but *last_scanned > after_id has met only undecodable rows
+ * and must continue after *last_scanned (the rows stay in the table and are logged).
+ * The DB lock is held only while copying the blobs; decoding happens outside it. */
+int
+nni_mqtt_qos_db_get_client_offline_msg_batch(sqlite3 *db, int64_t after_id,
+    const char *config_name, int limit, nng_msg **msgs, int64_t *ids,
+    int64_t *last_scanned)
+{
+	struct raw {
+		int64_t  id;
+		uint8_t  proto_ver;
+		uint8_t *bytes;
+		size_t   len;
+	};
+	sqlite3_stmt *stmt = NULL;
+	char sql[] = "SELECT id, proto_ver, data FROM " table_client_offline_msg
+	             " WHERE info_id = (SELECT id FROM " table_client_info
+	             " WHERE config_name = ? LIMIT 1) AND id > ? "
+	             " ORDER BY id ASC LIMIT ? ";
+	int n = 0, nraw = 0, rc = SQLITE_DONE;
+
+	*last_scanned = after_id;
+	if (limit <= 0) {
+		return 0;
+	}
+	struct raw *raw = nni_zalloc((size_t) limit * sizeof(*raw));
+	if (raw == NULL) {
+		return -1;
+	}
+
+	DB_LOCK();
+	if (sqlite3_prepare_v2(db, sql, strlen(sql), &stmt, 0) != SQLITE_OK) {
+		DB_UNLOCK();
+		nni_free(raw, (size_t) limit * sizeof(*raw));
+		return -1;
+	}
+	sqlite3_bind_text(stmt, 1, config_name, strlen(config_name), SQLITE_TRANSIENT);
+	sqlite3_bind_int64(stmt, 2, after_id);
+	sqlite3_bind_int(stmt, 3, limit);
+	while (nraw < limit && (rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+		const void *blob = sqlite3_column_blob(stmt, 2);
+		int         len  = sqlite3_column_bytes(stmt, 2);
+		raw[nraw].id        = sqlite3_column_int64(stmt, 0);
+		raw[nraw].proto_ver = (uint8_t) sqlite3_column_int(stmt, 1);
+		raw[nraw].len       = 0;
+		raw[nraw].bytes     = NULL;
+		if (blob != NULL && len > 0) {
+			raw[nraw].bytes = nni_alloc((size_t) len);
+			if (raw[nraw].bytes == NULL) {
+				rc = SQLITE_NOMEM; // stop here, nothing lost: rows stay in the table
+				break;
+			}
+			memcpy(raw[nraw].bytes, blob, (size_t) len);
+			raw[nraw].len = (size_t) len;
+		}
+		nraw++;
+	}
+	sqlite3_finalize(stmt);
+	DB_UNLOCK();
+
+	if (nraw == 0 && rc != SQLITE_DONE) {
+		nni_free(raw, (size_t) limit * sizeof(*raw));
+		return -1; // busy / I/O error / out of memory: not the same as an empty cache
+	}
+	if (rc != SQLITE_DONE && rc != SQLITE_ROW) {
+		// the rows read so far are good and stay valid; the next call starts after them and
+		// reports the error itself if it persists
+		log_warn("offline cache: read stopped after %d rows (sqlite rc %d)", nraw, rc);
+	}
+	for (int i = 0; i < nraw; i++) {
+		nni_msg *msg = NULL;
+		if (raw[i].bytes != NULL) {
+			msg = nni_mqtt_msg_deserialize(raw[i].bytes, raw[i].len, false, raw[i].proto_ver);
+			nni_free(raw[i].bytes, raw[i].len);
+		}
+		*last_scanned = raw[i].id;
+		if (msg == NULL) {
+			log_warn("offline cache: row %lld cannot be decoded, left in the table",
+			    (long long) raw[i].id);
+			continue;
+		}
+		msgs[n] = msg;
+		ids[n]  = raw[i].id;
+		n++;
+	}
+	nni_free(raw, (size_t) limit * sizeof(*raw));
+	return n;
+}
+
+/* Delete the given rows in one transaction. All or nothing: on any error the transaction is
+ * rolled back and the error returned, so the caller still knows the rows are there. */
+int
+nni_mqtt_qos_db_remove_client_offline_msg_batch(
+    sqlite3 *db, const int64_t *ids, int n)
+{
+	sqlite3_stmt *stmt = NULL;
+	char sql[] = "DELETE FROM " table_client_offline_msg " WHERE id = ?";
+
+	DB_LOCK();
+	int rc = sqlite3_exec(db, "BEGIN;", 0, 0, 0);
+	if (rc != SQLITE_OK) {
+		DB_UNLOCK();
+		return rc;
+	}
+	rc = sqlite3_prepare_v2(db, sql, strlen(sql), &stmt, 0);
+	for (int i = 0; rc == SQLITE_OK && i < n; i++) {
+		sqlite3_reset(stmt);
+		sqlite3_clear_bindings(stmt);
+		rc = sqlite3_bind_int64(stmt, 1, ids[i]);
+		if (rc == SQLITE_OK) {
+			rc = sqlite3_step(stmt);
+			rc = (rc == SQLITE_DONE) ? SQLITE_OK : rc;
+		}
+	}
+	if (stmt != NULL) {
+		sqlite3_finalize(stmt);
+	}
+	if (rc == SQLITE_OK) {
+		rc = sqlite3_exec(db, "COMMIT;", 0, 0, 0);
+	}
+	if (rc != SQLITE_OK) {
+		sqlite3_exec(db, "ROLLBACK;", 0, 0, 0);
+	}
+	DB_UNLOCK();
+	return rc;
 }
 
 void
@@ -1347,6 +1586,9 @@ nni_mqtt_msg_serialize(nni_msg *msg, size_t *out_len, uint8_t proto_ver)
 	// time:	nni_time(uint64)
 	// aio:		address value
 	uint8_t *bytes = nng_zalloc(len);
+	if (bytes == NULL) {
+		return NULL;
+	}
 
 	struct pos_buf buf = { .curpos = &bytes[0], .endpos = &bytes[len] };
 

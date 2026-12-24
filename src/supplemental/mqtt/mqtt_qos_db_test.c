@@ -4,6 +4,7 @@
 #include "mqtt_qos_db.h"
 #include "nng/mqtt/mqtt_client.h"
 #include "nng/nng.h"
+#include "nng/supplemental/util/platform.h"
 #include "nuts.h"
 #include "nng/supplemental/nanolib/cvector.h"
 
@@ -509,6 +510,393 @@ count_client_offline_rows(sqlite3 *db, const char *config_name)
 	return n;
 }
 
+/* ---- transaction ownership, eviction and replay reads (review findings) ---- */
+
+static int
+hook_rc(void *arg)
+{
+	return *(int *) arg; /* non-zero turns COMMIT into ROLLBACK */
+}
+
+static void
+stage_msgs(nni_lmq *lmq, int n)
+{
+	for (int i = 0; i < n; i++) {
+		nni_msg *msg;
+		nni_mqtt_msg_alloc(&msg, 0);
+		nni_mqtt_msg_set_packet_type(msg, NNG_MQTT_CONNECT);
+		nni_mqtt_msg_set_connect_proto_version(msg, 4);
+		nng_mqtt_msg_set_connect_keep_alive(msg, 60 + i);
+		nni_mqtt_msg_encode(msg);
+		nni_lmq_put(lmq, msg);
+	}
+}
+
+/* keep-alive values 60.. of the messages still in lmq, in queue order */
+static bool
+lmq_is_in_order(nni_lmq *lmq, int n)
+{
+	bool     ok = (int) nni_lmq_len(lmq) == n;
+	nni_msg *m;
+	for (int i = 0; ok && i < n; i++) {
+		if (nni_lmq_get(lmq, &m) != 0) {
+			return false;
+		}
+		ok = (nng_mqtt_msg_get_connect_keep_alive(m) == 60 + i);
+		nni_lmq_put(lmq, m);
+	}
+	return ok;
+}
+
+static int
+count_rows(sqlite3 *db, const char *sql)
+{
+	sqlite3_stmt *stmt = NULL;
+	int           n    = -1;
+	if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK &&
+	    sqlite3_step(stmt) == SQLITE_ROW) {
+		n = sqlite3_column_int(stmt, 0);
+	}
+	sqlite3_finalize(stmt);
+	return n;
+}
+
+/* A failed COMMIT must not lose messages: they stay in RAM, same order; a retry stores all. */
+void
+test_batch_insert_commit_failure(void)
+{
+	sqlite3 *db = NULL;
+	nni_lmq  lmq;
+	int      fail = 1;
+
+	remove(test_db_cache);
+	nni_mqtt_qos_db_init(&db, NULL, test_db_cache, false);
+	sqlite3_exec(db, "INSERT INTO t_client_info (config_name) VALUES ('hub');", NULL, NULL, NULL);
+	nni_lmq_init(&lmq, 16);
+	stage_msgs(&lmq, 10);
+
+	sqlite3_commit_hook(db, hook_rc, &fail);
+	NUTS_TRUE(nni_mqtt_qos_db_set_client_offline_msg_batch(db, &lmq, "hub", 4) != 0);
+	NUTS_TRUE(count_client_offline_rows(db, "hub") == 0);
+	NUTS_TRUE(lmq_is_in_order(&lmq, 10));
+
+	fail = 0;
+	NUTS_TRUE(nni_mqtt_qos_db_set_client_offline_msg_batch(db, &lmq, "hub", 4) == 0);
+	NUTS_TRUE(nni_lmq_len(&lmq) == 0);
+	NUTS_TRUE(count_client_offline_rows(db, "hub") == 10);
+
+	nni_lmq_fini(&lmq);
+	nni_mqtt_qos_db_close(db);
+	remove(test_db_cache);
+}
+
+/* An INSERT failing in the middle (here: the 5th) rolls everything back and keeps all messages. */
+void
+test_batch_insert_step_failure(void)
+{
+	sqlite3 *db = NULL;
+	nni_lmq  lmq;
+
+	remove(test_db_cache);
+	nni_mqtt_qos_db_init(&db, NULL, test_db_cache, false);
+	sqlite3_exec(db, "INSERT INTO t_client_info (config_name) VALUES ('hub');", NULL, NULL, NULL);
+	sqlite3_exec(db,
+	    "CREATE TRIGGER fail5 BEFORE INSERT ON t_client_offline_msg "
+	    "WHEN (SELECT count(*) FROM t_client_offline_msg) >= 4 "
+	    "BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+	    NULL, NULL, NULL);
+	nni_lmq_init(&lmq, 16);
+	stage_msgs(&lmq, 10);
+
+	NUTS_TRUE(nni_mqtt_qos_db_set_client_offline_msg_batch(db, &lmq, "hub", 4) != 0);
+	NUTS_TRUE(count_client_offline_rows(db, "hub") == 0);
+	NUTS_TRUE(lmq_is_in_order(&lmq, 10));
+
+	sqlite3_exec(db, "DROP TRIGGER fail5;", NULL, NULL, NULL);
+	NUTS_TRUE(nni_mqtt_qos_db_set_client_offline_msg_batch(db, &lmq, "hub", 4) == 0);
+	NUTS_TRUE(count_client_offline_rows(db, "hub") == 10);
+
+	nni_lmq_fini(&lmq);
+	nni_mqtt_qos_db_close(db);
+	remove(test_db_cache);
+}
+
+/* Keep exactly the newest `limit` rows of the client even when ids are sparse. */
+void
+test_evict_sparse_ids(void)
+{
+	sqlite3 *db = NULL;
+	char     sql[256];
+	int64_t  ids[] = { 10, 11, 20, 50, 51, 100, 101, 200 };
+	int64_t  cloud_ids[] = { 12, 21, 52, 102, 150, 201, 202, 203 };
+
+	remove(test_db_cache);
+	nni_mqtt_qos_db_init(&db, NULL, test_db_cache, false);
+	sqlite3_exec(db, "INSERT INTO t_client_info (config_name) VALUES ('hub'), ('cloud');", NULL, NULL, NULL);
+	int hub = nni_mqtt_qos_db_get_client_info_id(db, "hub");
+	for (size_t i = 0; i < sizeof(ids) / sizeof(ids[0]); i++) {
+		snprintf(sql, sizeof(sql),
+		    "INSERT INTO t_client_offline_msg (id, data, info_id) VALUES (%lld, 'x', %d);",
+		    (long long) ids[i], hub);
+		sqlite3_exec(db, sql, NULL, NULL, NULL);
+		// the other client's rows are interleaved in the id space
+		snprintf(sql, sizeof(sql),
+		    "INSERT INTO t_client_offline_msg (id, data, info_id) VALUES (%lld, 'y', %d);",
+		    (long long) cloud_ids[i], nni_mqtt_qos_db_get_client_info_id(db, "cloud"));
+		sqlite3_exec(db, sql, NULL, NULL, NULL);
+	}
+	nni_mqtt_qos_db_remove_oldest_client_offline_msg(db, 3, hub);
+	NUTS_TRUE(count_client_offline_rows(db, "hub") == 3);
+	NUTS_TRUE(count_rows(db, "SELECT min(id) FROM t_client_offline_msg WHERE info_id = "
+	                         "(SELECT id FROM t_client_info WHERE config_name='hub')") == 100);
+	NUTS_TRUE(count_client_offline_rows(db, "cloud") == 8); // untouched
+
+	// fewer rows than the limit: nothing is removed
+	nni_mqtt_qos_db_remove_oldest_client_offline_msg(db, 10, hub);
+	NUTS_TRUE(count_client_offline_rows(db, "hub") == 3);
+
+	nni_mqtt_qos_db_close(db);
+	remove(test_db_cache);
+}
+
+/* The cap is soft by 1/16 (the trim is O(limit) and is kept off the hot path), then exact. */
+void
+test_evict_soft_cap(void)
+{
+	sqlite3 *db = NULL;
+	char     sql[160];
+
+	remove(test_db_cache);
+	nni_mqtt_qos_db_init(&db, NULL, test_db_cache, false);
+	sqlite3_exec(db, "INSERT INTO t_client_info (config_name) VALUES ('hub');", NULL, NULL, NULL);
+	int hub = nni_mqtt_qos_db_get_client_info_id(db, "hub");
+	snprintf(sql, sizeof(sql), "INSERT INTO t_client_offline_msg (data, info_id) VALUES ('x', %d);", hub);
+	for (int i = 0; i < 17; i++) {
+		sqlite3_exec(db, sql, NULL, NULL, NULL);
+	}
+	nni_mqtt_qos_db_remove_oldest_client_offline_msg(db, 16, hub);
+	NUTS_TRUE(count_client_offline_rows(db, "hub") == 17); // within the slack
+	sqlite3_exec(db, sql, NULL, NULL, NULL);
+	nni_mqtt_qos_db_remove_oldest_client_offline_msg(db, 16, hub);
+	NUTS_TRUE(count_client_offline_rows(db, "hub") == 16); // trimmed back to the limit
+
+	nni_mqtt_qos_db_close(db);
+	remove(test_db_cache);
+}
+
+/* Undecodable rows must not stall the reader, and a storage error is not "empty". */
+void
+test_get_batch_corrupt_and_error(void)
+{
+	sqlite3 *db = NULL;
+	nni_lmq  lmq;
+	nng_msg *msgs[8];
+	int64_t  ids[8], last = 0;
+
+	remove(test_db_cache);
+	nni_mqtt_qos_db_init(&db, NULL, test_db_cache, false);
+	sqlite3_exec(db, "INSERT INTO t_client_info (config_name) VALUES ('hub');", NULL, NULL, NULL);
+	int hub = nni_mqtt_qos_db_get_client_info_id(db, "hub");
+	nni_lmq_init(&lmq, 8);
+	stage_msgs(&lmq, 3);
+	NUTS_TRUE(nni_mqtt_qos_db_set_client_offline_msg_batch(db, &lmq, "hub", 4) == 0);
+	for (int i = 0; i < 2; i++) {
+		char sql[128];
+		snprintf(sql, sizeof(sql), "INSERT INTO t_client_offline_msg (data, info_id) VALUES ('junk', %d);", hub);
+		sqlite3_exec(db, sql, NULL, NULL, NULL);
+	}
+
+	int n = nni_mqtt_qos_db_get_client_offline_msg_batch(db, 0, "hub", 8, msgs, ids, &last);
+	NUTS_TRUE(n == 3);
+	for (int i = 0; i < n; i++) {
+		nni_msg_free(msgs[i]);
+	}
+	NUTS_TRUE(last == 5); // scanned past the two junk rows too
+
+	// only junk left after row 3: no message, but the cursor can move on
+	n = nni_mqtt_qos_db_get_client_offline_msg_batch(db, 3, "hub", 8, msgs, ids, &last);
+	NUTS_TRUE(n == 0);
+	NUTS_TRUE(last == 5);
+	n = nni_mqtt_qos_db_get_client_offline_msg_batch(db, 5, "hub", 8, msgs, ids, &last);
+	NUTS_TRUE(n == 0 && last == 5); // really empty
+
+	sqlite3_exec(db, "DROP TABLE t_client_offline_msg;", NULL, NULL, NULL);
+	n = nni_mqtt_qos_db_get_client_offline_msg_batch(db, 0, "hub", 8, msgs, ids, &last);
+	NUTS_TRUE(n < 0); // storage error, not an empty cache
+
+	nni_lmq_fini(&lmq);
+	nni_mqtt_qos_db_close(db);
+	remove(test_db_cache);
+}
+
+/* Deleting acked rows is all or nothing and reports failure, so the caller keeps the ids. */
+void
+test_remove_batch_failure(void)
+{
+	sqlite3 *db = NULL;
+	nni_lmq  lmq;
+	int      fail = 1;
+	int64_t  del[] = { 1, 2, 3 };
+
+	remove(test_db_cache);
+	nni_mqtt_qos_db_init(&db, NULL, test_db_cache, false);
+	sqlite3_exec(db, "INSERT INTO t_client_info (config_name) VALUES ('hub');", NULL, NULL, NULL);
+	nni_lmq_init(&lmq, 8);
+	stage_msgs(&lmq, 5);
+	NUTS_TRUE(nni_mqtt_qos_db_set_client_offline_msg_batch(db, &lmq, "hub", 4) == 0);
+
+	sqlite3_commit_hook(db, hook_rc, &fail);
+	NUTS_TRUE(nni_mqtt_qos_db_remove_client_offline_msg_batch(db, del, 3) != 0);
+	NUTS_TRUE(count_client_offline_rows(db, "hub") == 5);
+	fail = 0;
+	NUTS_TRUE(nni_mqtt_qos_db_remove_client_offline_msg_batch(db, del, 3) == 0);
+	NUTS_TRUE(count_client_offline_rows(db, "hub") == 2);
+
+	nni_lmq_fini(&lmq);
+	nni_mqtt_qos_db_close(db);
+	remove(test_db_cache);
+}
+
+/* A failed spill leaves the source queue untouched (same messages, same order, nothing freed);
+ * a successful one removes exactly the stored ones from the head. */
+void
+test_spill_lmq_failure_keeps_queue(void)
+{
+	sqlite3                *db = NULL;
+	nni_lmq                 lmq;
+	nng_mqtt_sqlite_option  opt;
+	conf_sqlite             conf;
+	int                     fail = 1;
+
+	remove(test_db_cache);
+	nni_mqtt_qos_db_init(&db, NULL, test_db_cache, false);
+	sqlite3_exec(db, "INSERT INTO t_client_info (config_name) VALUES ('hub');", NULL, NULL, NULL);
+	memset(&opt, 0, sizeof(opt));
+	memset(&conf, 0, sizeof(conf));
+	conf.enable      = true;
+	opt.db           = db;
+	opt.sqlite_conf  = &conf;
+	opt.bridge_name  = "hub";
+	opt.proto_ver    = 4;
+
+	nni_lmq_init(&lmq, 16);
+	stage_msgs(&lmq, 10);
+
+	sqlite3_commit_hook(db, hook_rc, &fail);
+	NUTS_TRUE(nng_mqtt_sqlite_spill_lmq(&opt, &lmq, 6) == 0);
+	NUTS_TRUE(count_client_offline_rows(db, "hub") == 0);
+	NUTS_TRUE(lmq_is_in_order(&lmq, 10));
+
+	fail = 0;
+	NUTS_TRUE(nng_mqtt_sqlite_spill_lmq(&opt, &lmq, 6) == 6);
+	NUTS_TRUE(count_client_offline_rows(db, "hub") == 6);
+	NUTS_TRUE(nni_lmq_len(&lmq) == 4);
+	nni_msg *m;
+	NUTS_TRUE(nni_lmq_get(&lmq, &m) == 0);
+	NUTS_TRUE(nng_mqtt_msg_get_connect_keep_alive(m) == 66); // the 7th message is now the head
+	nni_msg_free(m);
+
+	nni_lmq_fini(&lmq);
+	nni_mqtt_qos_db_close(db);
+	remove(test_db_cache);
+}
+
+/* The bridge's entry points are used from several threads on ONE sqlite handle (the ingest
+ * worker spills, the client socket replays). Without the DB lock their BEGIN/COMMIT interleave
+ * ("cannot start a transaction within a transaction"). This pins the lock as a mechanism: a
+ * writer and a reader/deleter hammer the handle and no call may fail, no row may be lost. */
+#define CONC_BATCHES 150
+#define CONC_PER_BATCH 8
+
+struct conc {
+	sqlite3        *db;
+	nng_atomic_bool *writer_done;
+	int             errors;
+	int             moved; // reader: rows read and deleted
+};
+
+static void
+conc_writer(void *arg)
+{
+	struct conc *c = arg;
+	nni_lmq      lmq;
+	nni_lmq_init(&lmq, CONC_PER_BATCH);
+	for (int i = 0; i < CONC_BATCHES; i++) {
+		stage_msgs(&lmq, CONC_PER_BATCH);
+		if (nni_mqtt_qos_db_set_client_offline_msg_batch(c->db, &lmq, "hub", 4) != 0) {
+			c->errors++;
+			nni_lmq_flush(&lmq);
+		}
+	}
+	nni_lmq_fini(&lmq);
+	nng_atomic_set_bool(c->writer_done, true);
+}
+
+static void
+conc_reader(void *arg)
+{
+	struct conc *c      = arg;
+	int64_t      cursor = 0;
+	bool         last   = false;
+	for (;;) {
+		bool     done = nng_atomic_get_bool(c->writer_done);
+		nng_msg *msgs[16];
+		int64_t  ids[16], last_scanned = cursor;
+		int      n = nni_mqtt_qos_db_get_client_offline_msg_batch(
+                    c->db, cursor, "hub", 16, msgs, ids, &last_scanned);
+		if (n < 0) {
+			c->errors++;
+			break;
+		}
+		for (int i = 0; i < n; i++) {
+			nni_msg_free(msgs[i]);
+		}
+		if (n > 0) {
+			cursor = ids[n - 1];
+			if (nni_mqtt_qos_db_remove_client_offline_msg_batch(c->db, ids, n) != 0) {
+				c->errors++;
+			}
+			c->moved += n;
+		} else {
+			if (last) {
+				break;
+			}
+			last = done; // one more empty pass after the writer finished
+			nng_msleep(1);
+		}
+	}
+}
+
+void
+test_db_lock_serialises_threads(void)
+{
+	sqlite3     *db = NULL;
+	struct conc  w, r;
+	nng_thread  *tw, *tr;
+	nng_atomic_bool *done;
+
+	remove(test_db_cache);
+	nni_mqtt_qos_db_init(&db, NULL, test_db_cache, false);
+	sqlite3_exec(db, "INSERT INTO t_client_info (config_name) VALUES ('hub');", NULL, NULL, NULL);
+	NUTS_TRUE(nng_atomic_alloc_bool(&done) == 0);
+	nng_atomic_set_bool(done, false);
+	w = (struct conc) { .db = db, .writer_done = done };
+	r = (struct conc) { .db = db, .writer_done = done };
+	NUTS_TRUE(nng_thread_create(&tw, conc_writer, &w) == 0);
+	NUTS_TRUE(nng_thread_create(&tr, conc_reader, &r) == 0);
+	nng_thread_destroy(tw);
+	nng_thread_destroy(tr);
+
+	NUTS_TRUE(w.errors == 0);
+	NUTS_TRUE(r.errors == 0);
+	NUTS_TRUE(r.moved == CONC_BATCHES * CONC_PER_BATCH);
+	NUTS_TRUE(count_client_offline_rows(db, "hub") == 0);
+
+	nng_atomic_free_bool(done);
+	nni_mqtt_qos_db_close(db);
+	remove(test_db_cache);
+}
+
 /* The format version the per-node Bridge Cache records in PRAGMA user_version. */
 static int
 read_user_version(sqlite3 *db)
@@ -969,6 +1357,14 @@ TEST_LIST = {
 	    test_batch_insert_client_offline_msg },
 	{ "db_remove_oldest_client_offline_msg",
 	    test_remove_oldest_client_offline_msg },
+	{ "db_batch_insert_commit_failure", test_batch_insert_commit_failure },
+	{ "db_batch_insert_step_failure", test_batch_insert_step_failure },
+	{ "db_evict_sparse_ids", test_evict_sparse_ids },
+	{ "db_evict_soft_cap", test_evict_soft_cap },
+	{ "db_get_batch_corrupt_and_error", test_get_batch_corrupt_and_error },
+	{ "db_remove_batch_failure", test_remove_batch_failure },
+	{ "db_spill_lmq_failure_keeps_queue", test_spill_lmq_failure_keeps_queue },
+	{ "db_lock_serialises_threads", test_db_lock_serialises_threads },
 	{ "db_migrate_legacy_bridge_cache", test_migrate_legacy_bridge_cache },
 	{ "db_migrate_legacy_retry_after_failed_start",
 	    test_migrate_legacy_retry_after_failed_start },

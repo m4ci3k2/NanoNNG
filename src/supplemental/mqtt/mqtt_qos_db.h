@@ -148,6 +148,8 @@ extern int nni_mqtt_qos_db_set_client_offline_msg_batch(
     sqlite3 *, nni_lmq *, const char *, uint8_t);
 extern nng_msg *nni_mqtt_qos_db_get_client_offline_msg(sqlite3 *, int64_t *,const char *);
 extern int      nni_mqtt_qos_db_remove_client_offline_msg(sqlite3 *, int64_t);
+extern int      nni_mqtt_qos_db_get_client_offline_msg_batch(sqlite3 *, int64_t after_id, const char *config_name, int limit, nng_msg **msgs, int64_t *ids, int64_t *last_scanned);
+extern int      nni_mqtt_qos_db_remove_client_offline_msg_batch(sqlite3 *, const int64_t *ids, int n);
 extern int      nni_mqtt_qos_db_remove_all_client_offline_msg(sqlite3 *,const char *);
 
 extern int nni_mqtt_qos_db_set_client_info(
