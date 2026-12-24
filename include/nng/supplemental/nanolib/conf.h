@@ -386,6 +386,9 @@ struct conf_bridge_node {
 	uint8_t      qcongestion_control; // congestion control algorithm 1: bbr 0: cubic
 	bool         quic_0rtt;           // 0RTT.
 #endif
+	// pool of senders that drain ctx_msgs in parallel (nanomq/bridge.c); appended at the end
+	void        *resend_slots;
+	size_t       resend_count;
 };
 
 typedef struct conf_session_node conf_session_node;
