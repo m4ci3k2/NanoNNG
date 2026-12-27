@@ -43,6 +43,7 @@ static void mqtt_timer_cb(void *arg);
 #ifdef NNG_SUPP_SQLITE
 static void mqtt_replay_free_prefetched(mqtt_sock_t *s);
 #endif
+static void mqtt_flush_cb(void *arg);
 
 static int  mqtt_pipe_init(void *arg, nni_pipe *pipe, void *s);
 static void mqtt_pipe_fini(void *arg);
@@ -128,6 +129,7 @@ struct mqtt_sock_s {
 	nni_time  rp_warn;         // rate limit for storage warnings
 #endif
 	// user defined option
+	nni_aio  flush_aio;        // flush of the offline cache (ack-after-durable)
 	nni_time retry_wait;
 	uint8_t  timeout_backoff;
 #ifdef NNG_ENABLE_STATS
@@ -159,6 +161,7 @@ mqtt_sock_init(void *arg, nni_sock *sock)
 	nni_atomic_init_bool(&s->closed);
 	nni_atomic_set_bool(&s->closed, false);
 	nni_atomic_set(&s->next_packet_id, 1);
+	nni_aio_init(&s->flush_aio, mqtt_flush_cb, s);
 
 	// this is "semi random" start for request IDs.
 	s->retry      = NNI_SECOND * 5;
@@ -223,6 +226,8 @@ static void
 mqtt_sock_fini(void *arg)
 {
 	mqtt_sock_t *s = arg;
+	nni_aio_stop(&s->flush_aio);
+	nni_aio_fini(&s->flush_aio);
 	nni_id_map_fini(&s->sent_unack);
 #ifdef NNG_SUPP_SQLITE
 	mqtt_replay_free_prefetched(s);
@@ -247,10 +252,43 @@ mqtt_sock_fini(void *arg)
 	nni_mtx_fini(&s->mtx);
 }
 
+// A held PUBACK waits for the next flush, so this tick is the latency floor of
+// ack_after_durable. 1 ms: one commit per tick covers everything staged meanwhile.
+#define MQTT_FLUSH_TICK_MS 1
+// While ack_after_durable is off the timer has nothing to do: wake up rarely, so that it
+// still notices the feature being switched on, at no measurable cost per socket.
+#define MQTT_FLUSH_IDLE_TICK_MS 100
+
+static void
+mqtt_flush_cb(void *arg)
+{
+	mqtt_sock_t *s = arg;
+
+	if (nni_aio_result(&s->flush_aio) != 0 || nni_atomic_get_bool(&s->closed)) {
+		return;
+	}
+#if defined(NNG_SUPP_SQLITE)
+	// Held PUBACKs are released when their messages are committed, so a half-empty
+	// staging cache must not wait for the next message: flush it every tick.
+	if (nng_nano_ack_after_durable()) {
+		nni_mtx_lock(&s->mtx);
+		nni_mqtt_sqlite_option *sq = mqtt_sock_get_sqlite_option(s);
+		if (sqlite_is_enabled(sq) && !nni_lmq_empty(&sq->offline_cache)) {
+			sqlite_flush_offline_cache(sq);
+		}
+		nni_mtx_unlock(&s->mtx);
+		nni_sleep_aio(MQTT_FLUSH_TICK_MS, &s->flush_aio);
+		return;
+	}
+#endif
+	nni_sleep_aio(MQTT_FLUSH_IDLE_TICK_MS, &s->flush_aio);
+}
+
 static void
 mqtt_sock_open(void *arg)
 {
-	NNI_ARG_UNUSED(arg);
+	mqtt_sock_t *s = arg;
+	nni_sleep_aio(MQTT_FLUSH_IDLE_TICK_MS, &s->flush_aio);
 }
 
 static int

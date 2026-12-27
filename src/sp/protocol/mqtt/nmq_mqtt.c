@@ -11,6 +11,7 @@
 
 #include "core/nng_impl.h"
 #include "core/sockimpl.h"
+#include "nano_ack_order.h"
 #include "nng/nng.h"
 #include "nng/protocol/mqtt/mqtt.h"
 #include "nng/protocol/mqtt/mqtt_parser.h"
@@ -29,6 +30,13 @@ typedef struct nano_pipe   nano_pipe;
 typedef struct nano_sock   nano_sock;
 typedef struct nano_ctx    nano_ctx;
 typedef struct cs_msg_list cs_msg_list;
+
+// (File-scope atomics are zero-initialised, as elsewhere in this tree, e.g. tls_engine; there is
+// no one-time init point that runs before the first recv_cb.)
+// Audit counters for the shutdown log: held PUBACKs handed to a pipe, and dropped (pipe gone,
+// queue full, shutdown). A dropped PUBACK is not data loss: the publisher resends.
+static nni_atomic_int g_ack_sent;
+static nni_atomic_int g_ack_dropped;
 
 static void        nano_pipe_send_cb(void *);
 static void        nano_pipe_recv_cb(void *);
@@ -78,6 +86,9 @@ struct nano_pipe {
 	nano_sock  *broker;
 	conn_param *conn_param;
 	nni_lmq     rlmq; // only for sending cache
+	// ack-after-durable ordering: held PUBACKs are sent in the order the PUBLISHes arrived
+	nano_ack_order   ack_order;  // (under lk)
+	bool             qos2_warned; // logged once that QoS 2 publishes are not held (under lk)
 	// disconnect reason; set from cb threads, read while closing
 	nni_atomic_int reason_code;
 	uint32_t    id;  // pipe id of nni_pipe
@@ -564,6 +575,8 @@ nano_pipe_fini(void *arg)
 		nni_msg_free(msg);
 	}
 
+	// held PUBACKs that can no longer be sent: the publisher resends
+	nni_atomic_add(&g_ack_dropped, (int) nano_ack_order_fini(&p->ack_order));
 	if (!p->event) {
 		// we keep all structs in broker layer, except this conn_param
 		conn_param_free(p->conn_param);
@@ -1186,6 +1199,234 @@ again:
 	nni_mtx_unlock(&s->lk);
 }
 
+// ---------------------------------------------------------------------------
+// Persist-before-ack. With ack-after-durable enabled the broker does not send the
+// QoS 1 PUBACK when it receives the PUBLISH. The PUBACK is parked in a token on the
+// received message; the bridge takes a reference per bridged copy, and the PUBACK is
+// sent only when the last reference is dropped, i.e. when every bridged copy was
+// freed after its SQLite commit or after the sink's PUBACK. Sending is done by a
+// dedicated thread so that nni_msg_free() callers never take socket/pipe locks.
+
+// Memory bound of the queue behind a busy socket: a held ack is a few dozen bytes, and a burst
+// is at most the publisher's in-flight window, so 256k entries is far above any real need.
+#define NANO_ACK_QUEUE_MAX (1u << 18)
+
+// Flags written by the config thread and read by every recv_cb.
+static nni_atomic_int g_ack_hold;    // 1: QoS 1 PUBACKs are held
+static nni_atomic_int g_ack_ordered; // 1: release them in arrival order
+// Life cycle of the ack thread: 0 never started, 1 starting, 2 running, 3 failed, 4 stopped.
+static nni_atomic_int g_ack_state;
+static nni_mtx        g_ack_mtx;
+static nni_cv         g_ack_cv;
+static nni_thr        g_ack_thr;
+static bool           g_ack_stop = false; // under g_ack_mtx
+static nano_ack_token *g_ack_head = NULL; // under g_ack_mtx
+static nano_ack_token *g_ack_tail = NULL;
+
+// p->lk held. Sends the ack now, or queues it behind a busy socket. The queue is drained by
+// nano_pipe_send_cb: every completed send takes the next message from p->rlmq.
+static void
+nano_ack_put_on_pipe(nano_pipe *p, nni_msg *ack)
+{
+	if (nni_atomic_get_bool(&p->closed)) {
+		nni_atomic_inc(&g_ack_dropped);
+		nni_msg_free(ack);
+	} else if (!p->busy) {
+		nni_atomic_inc(&g_ack_sent);
+		p->busy = true;
+		nni_aio_set_msg(&p->aio_send, ack);
+		nni_pipe_send(p->pipe, &p->aio_send);
+	} else {
+		// Acks are released in bursts (one SQLite commit frees hundreds), so the queue
+		// behind a busy socket must grow instead of dropping: a dropped PUBACK leaves
+		// the message in flight at the publisher for good.
+		if (nni_lmq_full(&p->rlmq) && nni_lmq_cap(&p->rlmq) < NANO_ACK_QUEUE_MAX) {
+			(void) nano_nni_lmq_resize(&p->rlmq, nni_lmq_cap(&p->rlmq) * 2);
+		}
+		if (nni_lmq_put(&p->rlmq, ack) != 0) {
+			log_warn("Warning! held ack msg lost, ack queue of the pipe is full");
+			nni_atomic_inc(&g_ack_dropped);
+			nni_msg_free(ack);
+		} else {
+			nni_atomic_inc(&g_ack_sent);
+		}
+	}
+}
+
+static void
+nano_ack_emit(void *ctx, nni_msg *ack)
+{
+	nano_ack_put_on_pipe((nano_pipe *) ctx, ack);
+}
+
+// p->lk held. See nano_ack_order.h for the ordering rules.
+static void
+nano_ack_release_on_pipe(nano_pipe *p, nano_ack_token *t)
+{
+	nano_ack_order_release(&p->ack_order, t, nano_ack_emit, p);
+}
+
+// Lock order: s->lk, then p->lk. p->lk is taken before s->lk is dropped, so the pipe cannot be
+// finalised in between. No code path may take s->lk while holding p->lk: the ack thread nests
+// them in this order, so such a path would deadlock it, and every held PUBACK behind it.
+static void
+nano_ack_send(nano_ack_token *t)
+{
+	nano_sock *s = t->s;
+	nano_pipe *p;
+
+	nni_mtx_lock(&s->lk);
+	if ((p = nni_id_get(&s->pipes, t->pipe_id)) == NULL) {
+		// publisher is gone: it will resend after reconnecting
+		nni_mtx_unlock(&s->lk);
+		nni_atomic_inc(&g_ack_dropped);
+		nni_msg_free(t->ack);
+		nni_free(t, sizeof(*t));
+		return;
+	}
+	nni_mtx_lock(&p->lk);
+	nni_mtx_unlock(&s->lk);
+	if (nni_atomic_get_bool(&p->closed)) {
+		nni_atomic_inc(&g_ack_dropped);
+		nni_msg_free(t->ack);
+		nni_free(t, sizeof(*t));
+	} else {
+		nano_ack_release_on_pipe(p, t);
+	}
+	nni_mtx_unlock(&p->lk);
+}
+
+static void
+nano_ack_thread(void *arg)
+{
+	NNI_ARG_UNUSED(arg);
+	for (;;) {
+		nano_ack_token *list;
+		nni_mtx_lock(&g_ack_mtx);
+		while (g_ack_head == NULL && !g_ack_stop) {
+			nni_cv_wait(&g_ack_cv);
+		}
+		if (g_ack_head == NULL) { // stopping, and everything queued has been sent
+			nni_mtx_unlock(&g_ack_mtx);
+			return;
+		}
+		list       = g_ack_head;
+		g_ack_head = g_ack_tail = NULL;
+		nni_mtx_unlock(&g_ack_mtx);
+		while (list != NULL) {
+			nano_ack_token *n = list->next;
+			nano_ack_send(list);
+			list = n;
+		}
+	}
+}
+
+void *
+nng_nano_ack_token_ref(void *tok)
+{
+	if (tok != NULL) {
+		nni_atomic_inc(&((nano_ack_token *) tok)->refs);
+	}
+	return tok;
+}
+
+// The last reference is gone: queue the ack for the ack thread (nni_msg_free callers must not
+// take socket or pipe locks). Never called before the thread was started: tokens only exist
+// while ack-after-durable is enabled.
+void
+nng_nano_ack_token_unref(void *tok)
+{
+	nano_ack_token *t = tok;
+	if (t == NULL || nni_atomic_dec_nv(&t->refs) != 0) {
+		return;
+	}
+	t->next = NULL;
+	nni_mtx_lock(&g_ack_mtx);
+	if (g_ack_stop) {
+		// shutting down: the ack is not sent, the publisher resends
+		nni_mtx_unlock(&g_ack_mtx);
+		nni_atomic_inc(&g_ack_dropped);
+		nni_msg_free(t->ack);
+		nni_free(t, sizeof(*t));
+		return;
+	}
+	if (g_ack_tail != NULL) {
+		g_ack_tail->next = t;
+	} else {
+		g_ack_head = t;
+	}
+	g_ack_tail = t;
+	nni_cv_wake(&g_ack_cv);
+	nni_mtx_unlock(&g_ack_mtx);
+}
+
+// Starts the ack thread on the first enable (safe to call from several threads), and sets
+// the mode. The release hook is installed once, before the first token exists, and is never
+// changed while tokens are alive.
+void
+nng_nano_ack_after_durable_enable(bool on, bool ordered)
+{
+	if (on) {
+		for (;;) {
+			if (nni_atomic_cas(&g_ack_state, 0, 1)) {
+				nni_mtx_init(&g_ack_mtx);
+				nni_cv_init(&g_ack_cv, &g_ack_mtx);
+				g_ack_stop = false;
+				if (nni_thr_init(&g_ack_thr, nano_ack_thread, NULL) != 0) {
+					log_error("cannot start the ack thread, ack-after-durable stays off");
+					nni_atomic_set(&g_ack_state, 3);
+					return;
+				}
+				nni_thr_run(&g_ack_thr);
+				nni_msg_set_ack_release_fn(nng_nano_ack_token_unref);
+				nni_atomic_set(&g_ack_state, 2);
+				break;
+			}
+			int st = nni_atomic_get(&g_ack_state);
+			if (st == 1) { // another thread is starting it
+				nni_msleep(1);
+				continue;
+			}
+			if (st != 2) { // failed or already stopped: stays off
+				return;
+			}
+			break;
+		}
+	}
+	// The mode is broker-wide, not per bridge: once any bridge asked for ordered release it
+	// stays ordered, so a second bridge cannot silently switch it off.
+	if (on && nni_atomic_get(&g_ack_hold) != 0 && nni_atomic_get(&g_ack_ordered) != 0) {
+		ordered = true;
+	}
+	nni_atomic_set(&g_ack_ordered, ordered ? 1 : 0);
+	nni_atomic_set(&g_ack_hold, on ? 1 : 0);
+}
+
+// Stops holding, sends what is queued and joins the ack thread. For broker shutdown, after
+// the bridges flushed their caches (that is what releases the last held acks).
+void
+nng_nano_ack_after_durable_fini(void)
+{
+	if (!nni_atomic_cas(&g_ack_state, 2, 4)) {
+		return;
+	}
+	nni_atomic_set(&g_ack_hold, 0);
+	nni_mtx_lock(&g_ack_mtx);
+	g_ack_stop = true;
+	nni_cv_wake(&g_ack_cv);
+	nni_mtx_unlock(&g_ack_mtx);
+	nni_thr_fini(&g_ack_thr);
+	log_warn("ack-after-durable stopped: %d held PUBACKs handed to their pipes, %d dropped "
+	         "(publisher gone or shutting down; those publishers resend)",
+	    nni_atomic_get(&g_ack_sent), nni_atomic_get(&g_ack_dropped));
+}
+
+bool
+nng_nano_ack_after_durable(void)
+{
+	return nni_atomic_get(&g_ack_hold) != 0;
+}
+
 static void
 nano_pipe_recv_cb(void *arg)
 {
@@ -1229,6 +1470,33 @@ nano_pipe_recv_cb(void *arg)
 		log_trace("pipe is closed abruptly!");
 		nni_mtx_unlock(&p->lk);
 		return;
+	}
+	if (ack_msg != NULL && nng_nano_ack_after_durable() && msg != NULL && !p->qos2_warned &&
+	    nni_msg_cmd_type(ack_msg) == CMD_PUBREC && nng_msg_cmd_type(msg) == CMD_PUBLISH) {
+		// QoS 2: the PUBREC goes out at once, so ack_after_durable does NOT protect this publisher
+		p->qos2_warned = true;
+		log_warn("ack_after_durable does not hold the PUBREC of QoS 2 publishes: pipe %u publishes "
+		         "at QoS 2 and is not covered by persist-before-ack", p->id);
+	}
+	if (ack_msg != NULL && nng_nano_ack_after_durable() && msg != NULL &&
+	    nni_msg_cmd_type(ack_msg) == CMD_PUBACK &&
+	    nng_msg_cmd_type(msg) == CMD_PUBLISH) {
+		// persist-before-ack: park the PUBACK on the message instead of sending it
+		// If the token cannot be allocated the PUBACK goes out at once, below: this is the one
+		// place where the durability guarantee degrades (out of memory), and it fails safe
+		// for the publisher, not for the data.
+		nano_ack_token *tk = nni_zalloc(sizeof(*tk));
+		if (tk != NULL) {
+			nni_atomic_init(&tk->refs);
+			nni_atomic_set(&tk->refs, 1);
+			tk->s       = s;
+			tk->pipe_id = p->id;
+			tk->ordered = nni_atomic_get(&g_ack_ordered) != 0;
+			tk->seq     = nano_ack_order_assign(&p->ack_order);
+			tk->ack     = ack_msg;
+			nni_msg_set_ack_token(msg, tk);
+			ack_msg = NULL;
+		}
 	}
 	if (ack_msg  != NULL) {
 		if (!p->busy) {

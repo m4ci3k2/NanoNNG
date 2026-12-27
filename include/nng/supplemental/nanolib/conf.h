@@ -137,6 +137,8 @@ struct conf_sqlite {
 	    flush_mem_threshold; // flush to sqlite table when count of message
 	                         // is equal or greater than this value
 	uint64_t resend_interval; // resend caching message interval (ms)
+	bool     ack_in_order;      // with ack_after_durable: send held PUBACKs in the order the PUBLISHes arrived
+	bool     ack_after_durable; // hold the publisher PUBACK until the message is in SQLite or acked by the remote
 };
 
 typedef struct conf_sqlite conf_sqlite;

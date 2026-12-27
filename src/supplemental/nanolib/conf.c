@@ -917,6 +917,8 @@ conf_sqlite_init(conf_sqlite *sqlite)
 	sqlite->mounted_file_path   = NULL;
 	sqlite->flush_mem_threshold = 100;
 	sqlite->resend_interval     = 5000;
+	sqlite->ack_after_durable   = false;
+	sqlite->ack_in_order        = true;
 }
 
 // Deep-copy a Bridge Cache config. dst must already be initialised: its
@@ -933,6 +935,8 @@ conf_sqlite_copy(conf_sqlite *dst, const conf_sqlite *src)
 	dst->enable              = src->enable;
 	dst->disk_cache_size     = src->disk_cache_size;
 	dst->flush_mem_threshold = src->flush_mem_threshold;
+	dst->ack_after_durable   = src->ack_after_durable;
+	dst->ack_in_order        = src->ack_in_order;
 	dst->resend_interval     = src->resend_interval;
 	dst->mounted_file_path   = src->mounted_file_path
 	    ? strdup(src->mounted_file_path)
@@ -4421,6 +4425,10 @@ print_bridge_conf(conf_bridge *bridge, const char *prefix)
 			    node->name, node->sqlite.mounted_file_path);
 			log_info("%sbridge.mqtt.%s.sqlite.flush_mem_threshold: %ld", prefix,
 			    node->name, node->sqlite.flush_mem_threshold);
+			log_info("%sbridge.mqtt.%s.sqlite.ack_after_durable: %s", prefix,
+			    node->name, node->sqlite.ack_after_durable ? "true" : "false");
+			log_info("%sbridge.mqtt.%s.sqlite.ack_in_order: %s", prefix,
+			    node->name, node->sqlite.ack_in_order ? "true" : "false");
 		}
 	}
 
@@ -5165,6 +5173,14 @@ conf_sqlite_parse(
 		} else if ((value = get_conf_value_with_prefix(line, sz,
 		                key_prefix, ".resend_interval")) != NULL) {
 			sqlite->resend_interval = (uint64_t) atoll(value);
+			free(value);
+		} else if ((value = get_conf_value_with_prefix(line, sz,
+		                key_prefix, ".ack_after_durable")) != NULL) {
+			sqlite->ack_after_durable = nni_strcasecmp(value, "true") == 0;
+			free(value);
+		} else if ((value = get_conf_value_with_prefix(line, sz,
+		                key_prefix, ".ack_in_order")) != NULL) {
+			sqlite->ack_in_order = nni_strcasecmp(value, "true") == 0;
 			free(value);
 		}
 		free(line);

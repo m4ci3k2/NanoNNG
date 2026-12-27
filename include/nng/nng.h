@@ -1655,6 +1655,17 @@ NNG_DECL uint64_t nng_msg_get_timestamp(nng_msg *m);
 
 NNG_DECL void *nng_msg_get_conn_param(nng_msg *msg);
 NNG_DECL void  nng_msg_set_conn_param(nng_msg *msg, void *ptr);
+// Persist-before-ack: a QoS 1 PUBACK can be held on the received message and released
+// (sent) only when the last reference of the bridged copy is freed, i.e. after the
+// SQLite commit or the sink PUBACK.
+NNG_DECL void  nng_msg_set_ack_token(nng_msg *msg, void *tok);
+NNG_DECL void *nng_msg_get_ack_token(nng_msg *msg);
+NNG_DECL void *nng_msg_take_ack_token(nng_msg *msg);
+NNG_DECL void  nng_nano_ack_after_durable_enable(bool on, bool ordered);
+NNG_DECL bool  nng_nano_ack_after_durable(void);
+NNG_DECL void  nng_nano_ack_after_durable_fini(void); // broker shutdown: send queued acks, join the ack thread
+NNG_DECL void *nng_nano_ack_token_ref(void *tok);
+NNG_DECL void  nng_nano_ack_token_unref(void *tok);
 
 NNG_DECL const char    *conn_param_get_clientid(conn_param *cparam);
 NNG_DECL const uint8_t *conn_param_get_pro_name(conn_param *cparam);

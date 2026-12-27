@@ -12,6 +12,7 @@
 
 #include <nng/nng.h>
 
+#include "core/nng_impl.h"
 #include "nuts.h"
 
 void
@@ -806,6 +807,70 @@ test_msg_pipe_invalid(void)
 	nng_msg_free(msg);
 }
 
+/* ---- held-PUBACK token: reference counting and clone/dup semantics ---- */
+
+static int g_released;
+static void *g_released_tok;
+
+static void
+count_release(void *tok)
+{
+	g_released++;
+	g_released_tok = tok;
+}
+
+void
+test_msg_ack_token_refcount(void)
+{
+	nng_msg *msg;
+	nng_msg *dup;
+	int      tok;
+
+	nni_msg_set_ack_release_fn(count_release);
+	g_released = 0;
+
+	NUTS_PASS(nng_msg_alloc(&msg, 0));
+	nng_msg_set_ack_token(msg, &tok);
+	NUTS_TRUE(nng_msg_get_ack_token(msg) == &tok);
+
+	// clones share the message and its token: released once, by the last free
+	nni_msg_clone(msg);
+	nni_msg_clone(msg);
+	nng_msg_free(msg);
+	nng_msg_free(msg);
+	NUTS_TRUE(g_released == 0);
+	nng_msg_free(msg);
+	NUTS_TRUE(g_released == 1);
+	NUTS_TRUE(g_released_tok == &tok);
+
+	// a duplicate is independent and carries no token
+	g_released = 0;
+	NUTS_PASS(nng_msg_alloc(&msg, 0));
+	nng_msg_set_ack_token(msg, &tok);
+	NUTS_PASS(nng_msg_dup(&dup, msg));
+	NUTS_TRUE(nng_msg_get_ack_token(dup) == NULL);
+	nng_msg_free(dup);
+	NUTS_TRUE(g_released == 0);
+	nng_msg_free(msg);
+	NUTS_TRUE(g_released == 1);
+
+	// a taken token is not released by the free
+	g_released = 0;
+	NUTS_PASS(nng_msg_alloc(&msg, 0));
+	nng_msg_set_ack_token(msg, &tok);
+	NUTS_TRUE(nng_msg_take_ack_token(msg) == &tok);
+	NUTS_TRUE(nng_msg_get_ack_token(msg) == NULL);
+	nng_msg_free(msg);
+	NUTS_TRUE(g_released == 0);
+
+	// no token: nothing to release
+	NUTS_PASS(nng_msg_alloc(&msg, 0));
+	nng_msg_free(msg);
+	NUTS_TRUE(g_released == 0);
+
+	nni_msg_set_ack_release_fn(NULL);
+}
+
 TEST_LIST = {
 	{ "msg option", test_msg_option },
 	{ "msg empty", test_msg_empty },
@@ -850,5 +915,6 @@ TEST_LIST = {
 	{ "msg mixed operations", test_msg_mixed_operations },
 	{ "msg dup empty", test_msg_dup_empty },
 	{ "msg pipe invalid", test_msg_pipe_invalid },
+	{ "msg ack token refcount", test_msg_ack_token_refcount },
 	{ NULL, NULL },
 };

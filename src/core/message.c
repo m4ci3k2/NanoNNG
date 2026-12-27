@@ -37,6 +37,7 @@ struct nng_msg {
 	uint8_t *        payload_ptr; // payload
 	nni_time         times;		  // the time msg arrives
 	conn_param      *cparam;      // indicates where it originated
+	void            *ack_token;   // held PUBACK, released when this msg is freed (persist-before-ack)
 };
 
 #if 0
@@ -439,6 +440,12 @@ nni_msg_alloc(nni_msg **mp, size_t sz)
 	return (0);
 }
 
+// A duplicate is a new, independent message: it does NOT carry the ack token of the source
+// (the zero-initialised field stays NULL). A clone shares the message, so it shares the token
+// and the token is released once, when the last clone is freed. Whoever deep-copies a message
+// that must keep a held PUBACK pending has to take its own reference
+// (nng_nano_ack_token_ref + nng_msg_set_ack_token) on the copy; the bridge does so for every
+// bridged copy it builds.
 int
 nni_msg_dup(nni_msg **dup, const nni_msg *src)
 {
@@ -476,11 +483,45 @@ nni_msg_dup(nni_msg **dup, const nni_msg *src)
 	return (0);
 }
 
+// Called with the token when the last reference to a message is freed. Installed once, before
+// the first token is created, and never changed while tokens are alive.
+static void (*nni_msg_ack_release_fn)(void *) = NULL;
+
+void
+nni_msg_set_ack_release_fn(void (*fn)(void *))
+{
+	nni_msg_ack_release_fn = fn;
+}
+
+void
+nni_msg_set_ack_token(nni_msg *m, void *tok)
+{
+	m->ack_token = tok;
+}
+
+void *
+nni_msg_get_ack_token(nni_msg *m)
+{
+	return m->ack_token;
+}
+
+void *
+nni_msg_take_ack_token(nni_msg *m)
+{
+	void *t      = m->ack_token;
+	m->ack_token = NULL;
+	return t;
+}
+
 void
 nni_msg_free(nni_msg *m)
 {
 	if ((m != NULL) && (nni_atomic_dec_nv(&m->m_refcnt) == 0)) {
 		// struct nni_msg_opt *mo;
+		if (m->ack_token != NULL && nni_msg_ack_release_fn != NULL) {
+			nni_msg_ack_release_fn(m->ack_token);
+			m->ack_token = NULL;
+		}
 		nni_chunk_free(&m->m_body);
 
 		if (m->m_proto_ops != NULL &&

@@ -2419,6 +2419,24 @@ nng_msg_get_conn_param(nng_msg *msg)
 }
 
 void
+nng_msg_set_ack_token(nng_msg *msg, void *tok)
+{
+	nni_msg_set_ack_token(msg, tok);
+}
+
+void *
+nng_msg_get_ack_token(nng_msg *msg)
+{
+	return nni_msg_get_ack_token(msg);
+}
+
+void *
+nng_msg_take_ack_token(nng_msg *msg)
+{
+	return nni_msg_take_ack_token(msg);
+}
+
+void
 nng_msg_set_cmd_type(nng_msg *m, uint8_t cmd)
 {
 	nni_msg_set_cmd_type(m, cmd);

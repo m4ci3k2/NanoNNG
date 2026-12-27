@@ -762,6 +762,8 @@ conf_sqlite_parse_ver2(conf *config, cJSON *jso)
 		hocon_read_num(sqlite, disk_cache_size, jso_sqlite);
 		hocon_read_str(sqlite, mounted_file_path, jso_sqlite);
 		hocon_read_num(sqlite, flush_mem_threshold, jso_sqlite);
+		hocon_read_bool(sqlite, ack_after_durable, jso_sqlite);
+		hocon_read_bool(sqlite, ack_in_order, jso_sqlite);
 	}
 
 	return;
@@ -1552,6 +1554,8 @@ bridge_cache_parse_ver2(conf_sqlite *sqlite, cJSON *jso)
 	hocon_read_bool(sqlite, enable, jso);
 	hocon_read_num(sqlite, disk_cache_size, jso);
 	hocon_read_num(sqlite, flush_mem_threshold, jso);
+	hocon_read_bool(sqlite, ack_after_durable, jso);
+	hocon_read_bool(sqlite, ack_in_order, jso);
 	hocon_read_num(sqlite, resend_interval, jso);
 	hocon_read_str(sqlite, mounted_file_path, jso);
 

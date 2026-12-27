@@ -77,6 +77,10 @@ extern void          nni_msg_set_payload_ptr(nni_msg *m, uint8_t *ptr);
 extern void          nni_msg_set_cmd_type(nni_msg *m, uint8_t cmd);
 extern uint8_t       nni_msg_get_cmd_type(nni_msg *m);
 extern void          nni_msg_set_conn_param(nni_msg *m, void *ptr);
+extern void          nni_msg_set_ack_release_fn(void (*fn)(void *));
+extern void          nni_msg_set_ack_token(nni_msg *m, void *tok);
+extern void         *nni_msg_get_ack_token(nni_msg *m);
+extern void         *nni_msg_take_ack_token(nni_msg *m);
 extern uint8_t       nni_msg_get_preset_qos(nni_msg *m);
 extern uint16_t      nni_msg_get_pub_pid(nni_msg *m);
 
